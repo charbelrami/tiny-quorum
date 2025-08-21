@@ -1,0 +1,21 @@
+{
+  "name": "tiny-quorum",
+  "version": "0.1.0",
+  "description": "Multi-provider consensus with quorum. Tiny. ESM. No deps.",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    }
+  },
+  "types": "./index.d.ts",
+  "sideEffects": false,
+  "engines": { "node": ">=18" },
+  "files": ["index.js", "index.d.ts", "license", "readme.md"],
+  "scripts": { "test": "node --test" },
+  "keywords": ["quorum", "consensus", "multi-provider", "esm", "tiny"],
+  "author": "Charbel Rami",
+  "license": "MIT"
+}
+
