@@ -1,14 +1,27 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
+import { createRequire } from "node:module";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import createQuorum, {
   isQuorumFailed,
   isQuorumCancelled,
   isQuorumTimeout,
-} from "./index.js";
+} from "tiny-quorum";
 
 const never = () => new Promise(() => {});
+
+test(
+  "CommonJS can load the package on Node with require(esm)",
+  {
+    skip: !process.features.require_module,
+  },
+  () => {
+    const mod = createRequire(import.meta.url)("tiny-quorum");
+    assert.equal(mod.default, createQuorum);
+    assert.equal(mod.isQuorumFailed, isQuorumFailed);
+  }
+);
 
 test("the winning response stays readable and only pending providers are aborted", async () => {
   const parent = new AbortController();
@@ -46,6 +59,7 @@ test("the winning response stays readable and only pending providers are aborted
     signals.map((s) => s.aborted),
     [false, false, true]
   );
+  assert.equal(signals[2].reason.name, "QuorumReached");
   body.enqueue(new TextEncoder().encode("first"));
   body.close();
   assert.equal(await response.text(), "first");
@@ -122,7 +136,89 @@ test("two failures make a majority impossible even if the third provider hangs",
 
 test("split votes fail as soon as even the largest group cannot win", async () => {
   const run = createQuorum([() => "A", () => "B", () => "C", never]);
-  await assert.rejects(Promise.race([run(), setImmediate()]), isQuorumFailed);
+  await assert.rejects(Promise.race([run(), setImmediate()]), (error) => {
+    assert.ok(isQuorumFailed(error));
+    assert.equal(error.quorum, 3);
+    assert.deepEqual(error.counts, [1, 1, 1]);
+    assert.deepEqual(error.errors, []);
+    return true;
+  });
+});
+
+test("failure diagnostics capture only observed counts and indexed causes", async () => {
+  const offline = new Error("offline");
+  const invalid = new TypeError("missing version");
+  let pending;
+  const run = createQuorum(
+    [
+      async () => {
+        await setImmediate();
+        throw offline;
+      },
+      () => ({ version: "private-key" }),
+      () => ({ version: "other-key", payload: "private-value" }),
+      () => null,
+      () => ({ version: "other-key" }),
+      (signal) => {
+        pending = signal;
+        return never();
+      },
+    ],
+    {
+      key(value) {
+        if (!value) throw invalid;
+        return value.version;
+      },
+    }
+  );
+  await assert.rejects(run(), (error) => {
+    assert.ok(isQuorumFailed(error));
+    assert.equal(error.quorum, 4);
+    assert.deepEqual(error.counts, [2, 1]);
+    assert.deepEqual(error.errors, [
+      { index: 0, stage: "provider", cause: offline },
+      { index: 3, stage: "key", cause: invalid },
+    ]);
+    assert.doesNotMatch(
+      JSON.stringify(error),
+      /private-key|other-key|private-value/
+    );
+    assert.equal(pending.reason, error);
+    return true;
+  });
+});
+
+test("a timed-out provider contributes one error even if it later rejects", async () => {
+  let child;
+  const run = createQuorum(
+    (signal) =>
+      new Promise((_, reject) => {
+        child = signal;
+        signal.addEventListener("abort", () => reject(new Error("late")));
+      }),
+    { perAttemptTimeoutMs: 5 }
+  );
+  await assert.rejects(run(), (error) => {
+    assert.ok(isQuorumFailed(error));
+    assert.equal(child.reason.name, "TimeoutError");
+    assert.deepEqual(error.counts, []);
+    assert.deepEqual(error.errors, [
+      { index: 0, stage: "timeout", cause: child.reason },
+    ]);
+    return true;
+  });
+});
+
+test("the first pair to agree wins a two-of-four run", async () => {
+  const run = createQuorum(
+    ["A", "A", "B", "B"].map(
+      (value) => (_signal, fast) =>
+        value === fast ? value : setImmediate(value)
+    ),
+    { quorum: 2 }
+  );
+  assert.equal(await run("B"), "B");
+  assert.equal(await run("A"), "A");
 });
 
 test("a trailing group can still win when it needs every remaining vote", async () => {
@@ -145,6 +241,35 @@ test("synchronous provider and key errors each cost one vote", async () => {
     key: (v) => v ?? fail(),
   });
   assert.equal(await run(), "A");
+});
+
+test("promise and thenable keys reject the run without leaking rejections", async () => {
+  for (const key of [
+    async (value) => value,
+    async () => {
+      throw new Error("rejected key");
+    },
+    () => ({ then: (_, reject) => reject(new Error("rejected thenable")) }),
+  ]) {
+    let pending;
+    const run = createQuorum(
+      [
+        (signal) => {
+          pending = signal;
+          return never();
+        },
+        () => 42,
+      ],
+      { quorum: 1, key }
+    );
+    await assert.rejects(run(), (error) => {
+      assert.ok(error instanceof TypeError);
+      assert.match(error.message, /key.*synchronous/);
+      assert.equal(pending.reason, error);
+      return true;
+    });
+  }
+  await setImmediate();
 });
 
 test("all providers launch immediately and key evaluation stops at quorum", async () => {
@@ -202,8 +327,11 @@ test("overall timeout rejects and aborts pending work even with no other timers"
     { overallTimeoutMs: 5 }
   );
   const { promise, cancel } = run.start();
-  await assert.rejects(promise, isQuorumTimeout);
-  assert.equal(pending.aborted, true);
+  await assert.rejects(promise, (error) => {
+    assert.ok(isQuorumTimeout(error));
+    assert.equal(pending.reason, error);
+    return true;
+  });
   assert.equal(cancel(), false);
 });
 
@@ -215,9 +343,15 @@ test("cancel is idempotent and concurrent runs have independent signals", async 
   });
   const a = run.start("a");
   const b = run.start("b");
-  assert.equal(a.cancel(), true);
+  const reason = new Error("no longer needed");
+  assert.equal(a.cancel(reason), true);
   assert.equal(a.cancel(), false);
-  await assert.rejects(a.promise, isQuorumCancelled);
+  await assert.rejects(a.promise, (error) => {
+    assert.ok(isQuorumCancelled(error));
+    assert.equal(error.cause, reason);
+    assert.equal(signals[0].reason, reason);
+    return true;
+  });
   assert.equal(await b.promise, "b");
   assert.equal(b.cancel(), false);
   assert.deepEqual(
@@ -236,25 +370,56 @@ test("one parent listener cancels all pending attempts and is removed", async ()
   const run = createQuorum([provider, provider]).withSignal(parent.signal);
   const result = run();
   assert.equal(getEventListeners(parent.signal, "abort").length, 1);
-  parent.abort();
-  await assert.rejects(result, isQuorumCancelled);
-  assert.deepEqual(
-    signals.map((s) => s.aborted),
-    [true, true]
-  );
+  const reason = new Error("request closed");
+  parent.abort(reason);
+  await assert.rejects(result, (error) => {
+    assert.ok(isQuorumCancelled(error));
+    assert.equal(error.cause, reason);
+    return true;
+  });
+  assert.equal(signals.length, 2);
+  for (const signal of signals) assert.equal(signal.reason, reason);
   assert.equal(getEventListeners(parent.signal, "abort").length, 0);
 });
 
 test("a pre-aborted parent prevents launch and withSignal can override it", async () => {
   const parent = new AbortController();
   const other = new AbortController();
-  parent.abort();
+  parent.abort("already done");
   let calls = 0;
   const run = createQuorum(() => ++calls, { parentSignal: parent.signal });
-  await assert.rejects(run(), isQuorumCancelled);
+  await assert.rejects(run(), {
+    name: "QuorumCancelled",
+    cause: "already done",
+  });
   assert.equal(calls, 0);
   assert.equal(await run.withSignal(other.signal)(), 1);
   assert.equal(getEventListeners(other.signal, "abort").length, 0);
+});
+
+test("withSignal supports start, rebinding and cancellation without a reason", async () => {
+  const parent = new AbortController();
+  let child;
+  const bound = createQuorum((signal) => {
+    child = signal;
+    return never();
+  })
+    .withSignal(AbortSignal.abort())
+    .withSignal(parent.signal);
+  const first = bound.start();
+  assert.equal(first.cancel(), true);
+  await assert.rejects(first.promise, (error) => {
+    assert.ok(isQuorumCancelled(error));
+    assert.equal(child.reason, error);
+    return true;
+  });
+  const second = bound.start();
+  parent.abort(null);
+  await assert.rejects(second.promise, {
+    name: "QuorumCancelled",
+    cause: null,
+  });
+  assert.equal(child.reason, null);
 });
 
 test("mutating the original provider list cannot change the quorum", async () => {

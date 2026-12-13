@@ -21,6 +21,15 @@ const getRegion = createQuorum([
 await getRegion(); // "us"
 ```
 
+With a custom quorum, the first group to reach the threshold wins. For example,
+with `quorum: 2` and four providers split evenly between "us" and "eu", whichever
+pair finishes first wins. A strict majority prevents two groups from qualifying.
+
+In CommonJS on Node versions that support `require(esm)`, use
+`const { default: createQuorum } = require("tiny-quorum")`. On Node 18, use
+`const { default: createQuorum } = await import("tiny-quorum")` inside an async
+function.
+
 ## Comparing results
 
 By default, results match according to `Object.is`. Objects must be the same
@@ -46,6 +55,9 @@ await getRelease(); // { version: "2.0", source: "A" }
 You get the **first full result** in the winning group. Only the version was
 verified here. If a result is invalid, throw in the provider or `key` to discard
 its vote. Returning `undefined` counts as a vote for `undefined`.
+
+Returning a promise or thenable from `key` rejects the entire run with a
+`TypeError`. Do asynchronous work in the provider before returning its result.
 
 ## Calling providers
 
@@ -90,18 +102,34 @@ still possible.
 ## Cancellation
 
 ```js
-const { promise, cancel } = findRegion.start("user-123");
-cancel(); // true on the first cancellation of a pending run
-await promise; // rejects with QuorumCancelled
+const controller = new AbortController();
+const lookupRegion = findRegion.withSignal(controller.signal);
+const { promise, cancel } = lookupRegion.start("user-123");
+const reason = new Error("User signed out");
+cancel(reason); // true
+cancel(); // false, already settled
+await promise; // rejects with QuorumCancelled, with reason as its cause
 ```
 
-Use `findRegion.withSignal(signal)("user-123")` to override the default parent
-signal. Each run has independent votes, timers and cancellation.
+`withSignal(signal)` returns a new callable with its own `.start()` and
+`.withSignal()`. The latest binding overrides the default parent signal.
+`cancel(reason?)` affects one run. Aborting a parent cancels all runs bound to it.
+Both preserve the supplied reason as `QuorumCancelled.cause`.
 
 When a run settles, tiny-quorum aborts only pending providers. A winning
 `Response` body stays readable. Pass the signal to operations such as `fetch`
 so they can stop work promptly. Results from providers that ignore cancellation
 are discarded.
+
+Pending providers can inspect `signal.reason` to tell why they stopped.
+
+| Event | Provider's `signal.reason` |
+| --- | --- |
+| Quorum was reached | `DOMException` named `QuorumReached` |
+| Individual deadline | `DOMException` named `TimeoutError` |
+| Parent aborted | The parent's `signal.reason` |
+| Manual cancellation | The supplied reason, or the `QuorumCancelled` error if omitted |
+| Run failed or hit its overall deadline | The same error that rejects the run |
 
 ## Errors
 
@@ -119,5 +147,31 @@ immediately even if the last provider hangs.
 All three classes and predicates are named exports. `QuorumTimeout` is reserved
 for the overall deadline.
 
-Requires Node.js 18+ or a runtime with ESM and `AbortController`. TypeScript
-projects need `AbortSignal` from the DOM library or Node types.
+### Diagnosing a failed run
+
+`QuorumFailed` records the state at the moment quorum became impossible.
+
+```js
+import { isQuorumFailed } from "tiny-quorum";
+
+try {
+  await findRegion("user-123");
+} catch (error) {
+  if (!isQuorumFailed(error)) throw error;
+  console.log(error.quorum, error.counts);
+  for (const { index, stage, cause } of error.errors) {
+    console.log(index, stage, cause);
+  }
+}
+```
+
+- `quorum` is the required number of matching votes.
+- `counts` lists group sizes, largest first. For example, `[2, 1]` means two
+  providers agreed and one returned a different result. Keys and values are omitted.
+- `errors` lists observed failures in provider order. Each entry has the
+  zero-based provider `index`, a `stage` (`"provider"`, `"key"` or `"timeout"`)
+  and the original thrown value or timeout exception as `cause`. Disagreement
+  alone leaves this array empty. Providers still pending at failure are excluded.
+
+Requires Node.js 18+ or a runtime with ESM, `AbortController` and `DOMException`.
+TypeScript projects need `AbortSignal` from the DOM library or Node types.
