@@ -1,118 +1,123 @@
 # tiny-quorum
 
-Multi-provider consensus with quorum. Run multiple providers in parallel and resolve once a quorum of matching results is reached. Tiny, ESM-only, zero dependencies.
+**`Promise.any()` for when one answer isn't enough.**
 
-> Note: This package is ESM-only. For CommonJS consumers, use dynamic `import()` or create a small bridge module.
-
-## Install
+Run providers in parallel and resolve as soon as enough of them agree.
+A strict majority wins by default. ESM, zero dependencies, TypeScript declarations included.
 
 ```sh
-npm i tiny-quorum
-# or
-pnpm add tiny-quorum
-# or
-yarn add tiny-quorum
+npm install tiny-quorum
 ```
-
-## Usage
 
 ```js
 import createQuorum from "tiny-quorum";
 
-// Three providers: majority must agree on the same value
-const getRegion = createQuorum(
+const getRegion = createQuorum([
+  () => "us",
+  () => "eu",
+  () => "us",
+]);
+
+await getRegion(); // "us"
+```
+
+## Comparing results
+
+By default, results match according to `Object.is`. Objects must be the same
+reference. Two separate objects with identical fields count as different votes.
+`NaN` matches itself, and `0` and `-0` are distinct.
+
+For independent JSON responses, use a synchronous `key` function to choose what
+must agree. The same comparison rules apply to keys.
+
+```js
+const getRelease = createQuorum(
   [
-    async (signal, userId) => fetchJSON(`/providerA/region?u=${userId}`, { signal }),
-    async (signal, userId) => fetchJSON(`/providerB/region?u=${userId}`, { signal }),
-    async (signal, userId) => fetchJSON(`/providerC/region?u=${userId}`, { signal }),
+    () => ({ version: "2.0", source: "A" }),
+    () => ({ version: "1.9", source: "B" }),
+    () => ({ version: "2.0", source: "C" }),
   ],
-  {
-    // default quorum is majority: floor(N/2) + 1
-    // provide your own if you want 2-of-3, 3-of-5, etc.
-    quorum: 2,
-    // group by a stable key (default tries JSON.stringify; override for control)
-    key: (v) => v.region,
-    // Optional timeouts
-    perAttemptTimeoutMs: 3_000,
-    overallTimeoutMs: 5_000,
-  }
+  { key: (release) => release.version }
 );
 
-const region = await getRegion("user-123");
-
-// Per-call control
-const { promise, cancel } = getRegion.start("user-123");
-// cancel();
-
-// Parent AbortSignal
-const controller = new AbortController();
-const withParent = getRegion.withSignal(controller.signal);
-const region2 = await withParent("user-123");
-
-async function fetchJSON(url, { signal }) {
-  const res = await fetch(url, { signal });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
-}
+await getRelease(); // { version: "2.0", source: "A" }
 ```
 
-## API
+You get the **first full result** in the winning group. Only the version was
+verified here. If a result is invalid, throw in the provider or `key` to discard
+its vote. Returning `undefined` counts as a vote for `undefined`.
 
-### createQuorum(factories, options?)
+## Calling providers
 
-- **factories**: one or more `(signal, ...args) => Promise<T> | T` providers.
-- **options.quorum**: number (default `floor(N/2)+1`) required count of matching results to settle.
-- **options.key**: `(value: T) => K` projection used to group equal results (default attempts `JSON.stringify(value)` and falls back to `String(value)`).
-- **options.perAttemptTimeoutMs**: number (optional) abort a single attempt after this duration.
-- **options.overallTimeoutMs**: number (optional) abort the whole operation after this duration.
-- **options.parentSignal**: `AbortSignal` (optional) parent signal that cancels all child attempts.
-- **returns**: `(...args) => Promise<T>` with `.start(...)` and `.withSignal(...)`.
+`createQuorum(providers, options?)` accepts a provider function or a nonempty
+array of them. Each call starts a fresh run. Every provider receives its own
+`AbortSignal` followed by the arguments you pass to the run. Providers can
+return a value or a promise.
 
-### Methods on the returned function
-
-- `start(...args)` → `{ promise, cancel() }` to manage a single run; `cancel()` aborts in-flight attempts and rejects with `QuorumCancelled`.
-- `withSignal(parentSignal)` → returns a function bound to the provided parent signal.
-
-### Errors
-
-- **QuorumFailed**: thrown if all attempts settle without reaching the required quorum. Has `code === "E_QUORUM_FAILED"`.
-- **QuorumCancelled**: thrown when a run is cancelled (via `cancel()` or parent signal). Has `code === "E_QUORUM_CANCELLED"`.
-- **QuorumTimeout**: thrown when `overallTimeoutMs` elapses without reaching quorum. Has `code === "E_QUORUM_TIMEOUT"`.
-
-Helpers:
-
-- `isQuorumFailed(err)` → predicate for `QuorumFailed`.
-- `isQuorumCancelled(err)` → predicate for `QuorumCancelled`.
-- `isQuorumTimeout(err)` → predicate for `QuorumTimeout`.
-
-### Notes
-
-- All providers launch immediately (no staggering). When quorum is reached, remaining attempts are aborted.
-- If every attempt is cancelled (e.g., parent signal), the error will be `QuorumCancelled` rather than `QuorumFailed`.
-- Keying and equality: if you don’t supply `key`, non-primitives are grouped by `JSON.stringify(value)`; when serialization fails, a per-object identity is used (no false grouping across distinct objects). For best results, supply `key` that returns a stable primitive (e.g., string or number).
-
-### Quality Rationale
-
-- **Strict validation**: invalid `quorum` and timeout values throw (no silent clamping), catching configuration bugs early.
-- **Robust equality**: primitives use precise semantics; objects use `JSON.stringify` with identity fallback to avoid false positives.
-- **Abort hygiene**: always removes listeners and clears timers; cancels promptly via parent `AbortSignal` and `cancel()`.
-- **Timer unref**: attempts `unref()` on timers in Node so they don’t pin the event loop unnecessarily.
-- **Minimal surface**: keeps a tiny API focused on quorum-only semantics; no extra fanout/stagger/stats complexity.
-
-### TypeScript notes
-
-- This library references the standard `AbortSignal` type. In Node 18+ it is available globally. For TypeScript, ensure your `tsconfig.json` includes either `lib: ["dom"]` (for browser/edge runtimes) or the appropriate Node libs (`@types/node` for older setups):
-
-```json
-{
-  "compilerOptions": {
-    "lib": ["es2021", "dom"]
-  }
+```js
+function lookup(baseURL) {
+  return async (signal, id) => {
+    const url = new URL("/users/" + encodeURIComponent(id), baseURL);
+    const response = await fetch(url, { signal });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const user = await response.json();
+    if (typeof user.region !== "string") throw new Error("Missing region");
+    return user.region;
+  };
 }
+
+const findRegion = createQuorum(
+  ["https://a.example", "https://b.example", "https://c.example"].map(lookup),
+  { overallTimeoutMs: 3_000 }
+);
+
+const region = await findRegion("user-123");
 ```
 
-## Use cases
+| Option | Behavior |
+| --- | --- |
+| `quorum` | Integer from 1 to the provider count. Defaults to `Math.floor(count / 2) + 1`. |
+| `key` | Synchronous function to extract a comparison key. Defaults to the result itself. |
+| `perAttemptTimeoutMs` | Abort an individual provider and ignore any later result. |
+| `overallTimeoutMs` | Reject the whole run if the deadline expires. |
+| `parentSignal` | Cancel runs when this signal aborts. An already aborted signal prevents launch. |
 
-- Cross-vendor verification (e.g., crypto signatures, feature flags, config fetches).
-- Redundant data fetch with agreement (e.g., CDN metadata, geo lookup).
-- Result validation across heterogeneous providers.
+Both timeouts are optional and accept numbers from 1 to 3,600,000 milliseconds.
+In Node, active deadline timers keep the process alive until the run settles.
+Without a deadline, a stalled provider can keep a run pending while quorum is
+still possible.
+
+## Cancellation
+
+```js
+const { promise, cancel } = findRegion.start("user-123");
+cancel(); // true on the first cancellation of a pending run
+await promise; // rejects with QuorumCancelled
+```
+
+Use `findRegion.withSignal(signal)("user-123")` to override the default parent
+signal. Each run has independent votes, timers and cancellation.
+
+When a run settles, tiny-quorum aborts only pending providers. A winning
+`Response` body stays readable. Pass the signal to operations such as `fetch`
+so they can stop work promptly. Results from providers that ignore cancellation
+are discarded.
+
+## Errors
+
+Provider rejections, synchronous exceptions and individual deadlines each cost
+one vote. A run fails as soon as the largest group plus all remaining providers
+cannot reach quorum. For example, if two of three providers fail, the run rejects
+immediately even if the last provider hangs.
+
+| Error | Code | Predicate |
+| --- | --- | --- |
+| `QuorumFailed` | `E_QUORUM_FAILED` | `isQuorumFailed(err)` |
+| `QuorumCancelled` | `E_QUORUM_CANCELLED` | `isQuorumCancelled(err)` |
+| `QuorumTimeout` | `E_QUORUM_TIMEOUT` | `isQuorumTimeout(err)` |
+
+All three classes and predicates are named exports. `QuorumTimeout` is reserved
+for the overall deadline.
+
+Requires Node.js 18+ or a runtime with ESM and `AbortController`. TypeScript
+projects need `AbortSignal` from the DOM library or Node types.

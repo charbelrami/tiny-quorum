@@ -1,7 +1,7 @@
 {
   "name": "tiny-quorum",
   "version": "0.1.0",
-  "description": "Multi-provider consensus with quorum. Tiny. ESM. No deps.",
+  "description": "Run providers in parallel and resolve as soon as enough of them agree.",
   "type": "module",
   "exports": {
     ".": {
